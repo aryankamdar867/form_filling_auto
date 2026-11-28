@@ -70,6 +70,10 @@ export class AiProviderError extends Error {
     message: string,
     /** The requested model doesn't exist / was retired. */
     public modelUnavailable = false,
+    /** The request was too big for the provider's per-request token limit (HTTP 413). */
+    public tooLarge = false,
+    /** Seconds the provider asked us to wait before retrying (HTTP 429). */
+    public retryAfter: number | null = null,
   ) {
     super(message);
   }
@@ -128,16 +132,35 @@ export async function completePrompt(p: ResolvedProvider, prompt: string): Promi
   const cached = fallbackCache.get(cacheKey);
   if (cached) return requestOnce({ ...p, model: cached }, prompt);
   try {
-    return await requestOnce(p, prompt);
+    return await withRateLimitRetry(() => requestOnce(p, prompt));
   } catch (e) {
     if (!(e instanceof AiProviderError) || !e.modelUnavailable) throw e;
     const replacement = pickFallbackModel(p.info.id, await listModels(p), p.model);
     if (!replacement) throw e;
     fallbackCache.set(cacheKey, replacement);
     console.warn(`[FormFill] ${p.info.label} model "${p.model}" unavailable; using "${replacement}" instead.`);
-    return requestOnce({ ...p, model: replacement }, prompt);
+    return withRateLimitRetry(() => requestOnce({ ...p, model: replacement }, prompt));
   }
 }
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** On a per-minute rate limit, wait as long as the provider asks (up to 30s) and retry, at most twice. */
+async function withRateLimitRetry<T>(fn: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!(e instanceof AiProviderError) || e.code !== "AI_RATE_LIMITED" || attempt >= 2) throw e;
+      const wait = Math.min(Math.max(e.retryAfter ?? 10, 1), 30);
+      if ((e.retryAfter ?? 0) > 30) throw e; // daily quota, not worth waiting for
+      await sleep(wait * 1000);
+    }
+  }
+}
+
+/** Upper bound on the reply size; ~20 short answers plus reasoning fit comfortably. */
+export const MAX_OUTPUT_TOKENS = 2500;
 
 async function requestOnce(p: ResolvedProvider, prompt: string): Promise<string> {
   const { info, apiKey, model } = p;
@@ -151,7 +174,11 @@ async function requestOnce(p: ResolvedProvider, prompt: string): Promise<string>
           headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
           body: JSON.stringify({
             contents: [{ role: "user", parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.4, responseMimeType: "application/json" },
+            generationConfig: {
+              temperature: 0.4,
+              responseMimeType: "application/json",
+              maxOutputTokens: MAX_OUTPUT_TOKENS,
+            },
           }),
           signal: AbortSignal.timeout(45_000),
           cache: "no-store",
@@ -171,6 +198,10 @@ async function requestOnce(p: ResolvedProvider, prompt: string): Promise<string>
           model,
           temperature: 0.4,
           messages: [{ role: "user", content: prompt }],
+          // Free tiers count max output tokens against the per-request limit, so keep it modest.
+          max_tokens: MAX_OUTPUT_TOKENS,
+          // gpt-oss models "think" before answering; low effort keeps that short.
+          ...(/gpt-oss/.test(model) ? { reasoning_effort: "low" } : {}),
           // Groq supports strict JSON mode; for OpenRouter's varied free models we parse leniently instead.
           ...(info.id === "groq" ? { response_format: { type: "json_object" } } : {}),
         }),
@@ -183,7 +214,17 @@ async function requestOnce(p: ResolvedProvider, prompt: string): Promise<string>
   }
 
   if (res.status === 429) {
-    throw new AiProviderError("AI_RATE_LIMITED", `${info.label} free-tier limit reached. Wait a minute and try again.`);
+    const ra = Number(res.headers.get("retry-after"));
+    throw new AiProviderError(
+      "AI_RATE_LIMITED",
+      `${info.label} free-tier limit reached. Wait a minute and try again.`,
+      false,
+      false,
+      Number.isFinite(ra) && ra > 0 ? ra : null,
+    );
+  }
+  if (res.status === 413) {
+    throw new AiProviderError("AI_FAILED", `This form is too large for ${info.label}'s free tier in one request.`, false, true);
   }
   if (!res.ok) {
     const detail = await res.text().catch(() => "");

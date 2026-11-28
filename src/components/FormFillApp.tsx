@@ -118,7 +118,8 @@ export function FormFillApp() {
       const { filled } = applyAiAnswers(f.questions, current, data.answers);
       // Only fills questions that are still empty, so edits made while waiting are kept.
       setAnswers((prev) => applyFallback(f.questions, applyAiAnswers(f.questions, prev, data.answers).answers, p));
-      setAi({ status: "done", message: `AI answered ${filled} question${filled === 1 ? "" : "s"} — please review them.` });
+      const msg = `AI answered ${filled} question${filled === 1 ? "" : "s"} — please review them.`;
+      setAi({ status: "done", message: data.note ? `${msg} ${data.note}` : msg });
     } catch {
       setAi({ status: "error", message: "Couldn't reach the AI service." });
       setAnswers((prev) => applyFallback(f.questions, prev, p));
@@ -264,7 +265,7 @@ export function FormFillApp() {
             </div>
             {ai.status === "running" && (
               <p className="mt-3 animate-pulse text-xs text-fuchsia-700 dark:text-fuchsia-300">
-                ✨ AI is answering the questions your profile didn&apos;t cover…
+                ✨ AI is answering the questions your profile didn&apos;t cover… (long forms can take up to a minute on the free tier)
               </p>
             )}
             {(ai.status === "done" || ai.status === "error") && (

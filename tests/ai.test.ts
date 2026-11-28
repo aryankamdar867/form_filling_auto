@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyAiAnswers, buildAiPrompt, extractJsonObject, sanitizeAiAnswers } from "@/lib/ai";
+import { applyAiAnswers, batchQuestions, buildAiPrompt, extractJsonObject, sanitizeAiAnswers } from "@/lib/ai";
 import { autoFill } from "@/lib/autofill";
 import { parseFormHtml } from "@/lib/parser";
 import { EMPTY_PROFILE, OTHER_OPTION } from "@/lib/types";
@@ -68,5 +68,26 @@ describe("applyAiAnswers", () => {
     expect(answers["entry.1000000013"]).toMatchObject({ value: "Excited to attend!", source: "ai" });
     expect(answers["entry.1000000171"].source).toBe("none");
     expect(filled).toBe(4);
+  });
+});
+
+describe("batchQuestions", () => {
+  const many = Array.from({ length: 40 }, (_, i) => ({
+    ...form.questions[0],
+    entryId: `entry.${i}`,
+    title: `Question number ${i} with some reasonably long wording to take up space`,
+  }));
+  it("splits by count and keeps order", () => {
+    const b = batchQuestions(many, 1_000_000, 15);
+    expect(b.map((x) => x.length)).toEqual([15, 15, 10]);
+    expect(b.flat().map((q) => q.entryId)).toEqual(many.map((q) => q.entryId));
+  });
+  it("splits by size", () => {
+    const b = batchQuestions(many, 500, 100);
+    expect(b.length).toBeGreaterThan(3);
+    expect(b.every((x) => x.length >= 1)).toBe(true);
+  });
+  it("puts an oversized single question in its own batch", () => {
+    expect(batchQuestions([many[0]], 10, 15)).toEqual([[many[0]]]);
   });
 });

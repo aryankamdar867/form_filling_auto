@@ -6,4 +6,4 @@ next-env.d.ts
 *.tsbuildinfo
 .env*
 !.env.example
-.claude/settings.local.json
+.claude/

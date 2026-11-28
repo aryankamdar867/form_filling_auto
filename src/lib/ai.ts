@@ -5,11 +5,33 @@ import { OTHER_OPTION } from "./types";
 /** Describe one question compactly for the model. */
 function describeQuestion(q: FormQuestion): Record<string, unknown> {
   const d: Record<string, unknown> = { id: q.entryId, question: q.title, type: q.type, required: q.required };
-  if (q.description) d.help = q.description;
+  if (q.description) d.help = q.description.length > 300 ? `${q.description.slice(0, 300)}…` : q.description;
   if (q.options.length) d.options = q.options.map((o) => o.label);
   if (q.hasOther) d.allowsOther = true;
   if (q.scaleLabels) d.scale = q.scaleLabels;
   return d;
+}
+
+/**
+ * Split questions into batches small enough for free-tier per-request token limits
+ * (Groq's free tier allows ~8k tokens per request including the reply).
+ */
+export function batchQuestions(questions: FormQuestion[], maxChars = 6000, maxCount = 15): FormQuestion[][] {
+  const batches: FormQuestion[][] = [];
+  let current: FormQuestion[] = [];
+  let size = 0;
+  for (const q of questions) {
+    const len = JSON.stringify(describeQuestion(q)).length;
+    if (current.length && (size + len > maxChars || current.length >= maxCount)) {
+      batches.push(current);
+      current = [];
+      size = 0;
+    }
+    current.push(q);
+    size += len;
+  }
+  if (current.length) batches.push(current);
+  return batches;
 }
 
 /** Build the prompt sent to the model. Pure, so it can be unit-tested. */
@@ -38,7 +60,7 @@ export function buildAiPrompt(req: AiAnswerRequest): string {
     ctx || "- (no details provided)",
     "",
     "Questions:",
-    JSON.stringify(req.questions.map(describeQuestion), null, 1),
+    JSON.stringify(req.questions.map(describeQuestion)),
   ]
     .filter((l, i, a) => !(l === "" && a[i - 1] === ""))
     .join("\n");

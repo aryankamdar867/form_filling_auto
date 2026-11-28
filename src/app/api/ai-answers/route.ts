@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
-import { buildAiPrompt, extractJsonObject, sanitizeAiAnswers } from "@/lib/ai";
+import { batchQuestions, buildAiPrompt, extractJsonObject, sanitizeAiAnswers } from "@/lib/ai";
 import { AiProviderError, completePrompt, resolveProvider } from "@/lib/server/ai-providers";
-import type { AiAnswerRequest, AiAnswerResponse, AiErrorCode } from "@/lib/types";
+import type { AiAnswerRequest, AiAnswerResponse, AiErrorCode, FormQuestion } from "@/lib/types";
+import type { ResolvedProvider } from "@/lib/server/ai-providers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -46,20 +47,49 @@ export async function POST(req: Request) {
   }
 
   const questions = body.questions.slice(0, MAX_QUESTIONS);
-  let text: string;
-  try {
-    text = await completePrompt(provider, buildAiPrompt({ ...body, questions }));
-  } catch (e) {
-    if (e instanceof AiProviderError) return fail(e.code, e.message, e.code === "AI_RATE_LIMITED" ? 429 : 502);
-    return fail("AI_FAILED", "The AI request failed unexpectedly.", 502);
+  const answers: Record<string, string | string[]> = {};
+  let firstError: AiProviderError | null = null;
+
+  // Answer one batch; if the provider says it's too large, split it in half and try each part.
+  const answerBatch = async (batch: FormQuestion[]): Promise<void> => {
+    try {
+      const text = await completePrompt(provider, buildAiPrompt({ ...body, questions: batch }));
+      const parsed = extractJsonObject(text);
+      if (!parsed) throw new AiProviderError("AI_FAILED", `${provider.info.label}'s reply couldn't be read as answers.`);
+      Object.assign(answers, sanitizeAiAnswers(parsed, batch));
+    } catch (e) {
+      if (e instanceof AiProviderError && e.tooLarge && batch.length > 1) {
+        const mid = Math.ceil(batch.length / 2);
+        await answerBatch(batch.slice(0, mid));
+        await answerBatch(batch.slice(mid));
+        return;
+      }
+      throw e;
+    }
+  };
+
+  // Sequential on purpose: free tiers limit tokens per minute, and completePrompt waits out 429s.
+  for (const batch of batchQuestions(questions)) {
+    try {
+      await answerBatch(batch);
+    } catch (e) {
+      firstError = e instanceof AiProviderError ? e : new AiProviderError("AI_FAILED", "The AI request failed unexpectedly.");
+      break; // a rate-limit or key problem will hit the remaining batches too
+    }
   }
 
-  const parsed = extractJsonObject(text);
-  if (!parsed) return fail("AI_FAILED", `${provider.info.label}'s reply couldn't be read as answers. Try again.`, 502);
-
+  const answered = Object.keys(answers).length;
+  if (firstError && answered === 0) {
+    return fail(firstError.code, firstError.message, firstError.code === "AI_RATE_LIMITED" ? 429 : 502);
+  }
   return NextResponse.json<AiAnswerResponse>({
     ok: true,
-    answers: sanitizeAiAnswers(parsed, questions),
-    model: `${provider.info.label} · ${provider.model}`,
+    answers,
+    model: modelLabel(provider),
+    ...(firstError ? { note: `Some questions were skipped: ${firstError.message} Click "Fill remaining with AI" to retry.` } : {}),
   });
+}
+
+function modelLabel(p: ResolvedProvider) {
+  return `${p.info.label} · ${p.model}`;
 }

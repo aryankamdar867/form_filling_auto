@@ -178,5 +178,5 @@ export interface AiAnswerRequest {
 export type AiErrorCode = "AI_NOT_CONFIGURED" | "AI_RATE_LIMITED" | "AI_FAILED" | "INVALID_REQUEST";
 
 export type AiAnswerResponse =
-  | { ok: true; answers: Record<string, string | string[]>; model: string }
+  | { ok: true; answers: Record<string, string | string[]>; model: string; note?: string }
   | ApiError<AiErrorCode>;
